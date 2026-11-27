@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from 'next';
 import Script from 'next/script';
 import '../styles/globals.css';
+import 'katex/dist/katex.min.css';
 import { ToastProvider } from '../components/Toast';
 
 const SITE_URL = 'https://alif-tools.mnr.bd';
@@ -10,7 +11,7 @@ const OG_IMAGE = '/og-image.png';
 export const metadata: Metadata = {
     metadataBase: new URL(SITE_URL),
     title: {
-        default: 'ALIF Tool (ALIF Tools) — Free Image, PDF & Markdown Tools',
+        default: 'ALIF Tool — Free Image, PDF & Markdown Tools',
         template: `%s | ${SITE_NAME}`,
     },
     description:
@@ -155,18 +156,6 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
                 <link
                     rel="stylesheet"
                     href="https://cdnjs.cloudflare.com/ajax/libs/react-image-crop/10.0.9/ReactCrop.min.css"
-                />
-                <link
-                    rel="stylesheet"
-                    href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css"
-                    integrity="sha384-n8MVd4RsNIU0tAv4ct0nTaAbDJwPJzDEaqSD1odI+WdtXRGWt2kTvGFasHpSy3SV"
-                    crossOrigin="anonymous"
-                />
-                <Script
-                    src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"
-                    integrity="sha384-XjKyOOlGwcjNTAIQHIpgOno0Hl1YQqzUOEleOLALmuqehneUG+vnGctmUb0ZY0l8"
-                    crossOrigin="anonymous"
-                    strategy="beforeInteractive"
                 />
                 <Script
                     src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js"

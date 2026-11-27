@@ -10,6 +10,11 @@ import {
     measureBengaliWidthPt,
     renderBengali,
 } from '../../../lib/fonts/bengaliCanvas';
+import {
+    clearMathCache,
+    getCachedMathImage,
+    renderMathImage,
+} from '../../../lib/math/mathCanvas';
 
 const CHAR_REPLACEMENTS: Record<string, string> = {
     '\u00A0': ' ', '\u2007': ' ', '\u2009': ' ', '\u200A': ' ', '\u202F': ' ', '\u200B': '',
@@ -109,10 +114,12 @@ interface Run {
     font: FontKey;
     color?: [number, number, number];
     strike?: boolean;
+    math?: boolean;
+    display?: boolean;
 }
 
 const INLINE_PATTERN =
-    /(!?\[[^\]]*\]\([^)\s]+\))|(`[^`\n]+`)|(\*\*[^*]+\*\*)|(__[^_]+__)|(~~[^~\n]+~~)|(\*[^*\n]+\*)|(_[^_\n]+_)/g;
+    /(\$\$[^$\n]+?\$\$)|(\$(?!\s)(?:\\.|[^$\\\n])+?(?<!\s)\$)|(!?\[[^\]]*\]\([^)\s]+\))|(`[^`\n]+`)|(\*\*[^*]+\*\*)|(__[^_]+__)|(~~[^~\n]+~~)|(\*[^*\n]+\*)|(_[^_\n]+_)/g;
 
 const BASE_COLOR: [number, number, number] = [32, 38, 48];
 const LINK_COLOR: [number, number, number] = [12, 102, 194];
@@ -134,18 +141,24 @@ const parseInline = (input: string, base: FontKey = 'normal'): Run[] => {
         const token = match[0];
 
         if (match[1]) {
+            const expr = token.slice(2, -2).trim();
+            if (expr) runs.push({ text: expr, font: base, math: true, display: true });
+        } else if (match[2]) {
+            const expr = token.slice(1, -1).trim();
+            if (expr) runs.push({ text: expr, font: base, math: true, display: false });
+        } else if (match[3]) {
             const label = sanitizeText(token.replace(/^!?\[([^\]]*)\]\([^)\s]+\)$/, '$1'));
             if (label) runs.push({ text: label, font: base, color: LINK_COLOR });
-        } else if (match[2]) {
+        } else if (match[4]) {
             const code = sanitizeText(token.slice(1, -1));
             if (code) runs.push({ text: code, font: base === 'normal' ? 'code' : 'codebold', color: [120, 40, 60] });
-        } else if (match[3] || match[4]) {
+        } else if (match[5] || match[6]) {
             const strong = sanitizeText(token.replace(/^(\*\*|__)([\s\S]*)\1$/, '$2'));
             if (strong) runs.push({ text: strong, font: base === 'normal' ? 'bold' : 'bolditalic' });
-        } else if (match[5]) {
+        } else if (match[7]) {
             const struck = sanitizeText(token.replace(/^~~([\s\S]*)~~$/, '$1'));
             if (struck) runs.push({ text: struck, font: base, strike: true });
-        } else if (match[6] || match[7]) {
+        } else if (match[8] || match[9]) {
             const em = sanitizeText(token.replace(/^(\*|_)([\s\S]*)\1$/, '$2'));
             if (em) runs.push({ text: em, font: base === 'bold' ? 'bolditalic' : 'italic' });
         }
@@ -177,12 +190,56 @@ export const buildPdfBytes = async (blocks: MdBlock[], title: string): Promise<j
         await ensureBengaliFont();
     }
 
+    clearMathCache();
+    const mathTasks: Promise<unknown>[] = [];
+    const queueInlineMath = (input: string, base: FontKey, size: number) => {
+        for (const run of parseInline(input, base)) {
+            if (run.math) {
+                mathTasks.push(
+                    renderMathImage(run.text, Boolean(run.display), size, run.color ?? BASE_COLOR),
+                );
+            }
+        }
+    };
+    for (const block of blocks) {
+        switch (block.type) {
+            case 'heading': {
+                const size = [24, 19, 16, 14, 12, 11][Math.min(block.level, 6) - 1];
+                queueInlineMath(block.text, 'bold', size);
+                break;
+            }
+            case 'paragraph':
+                queueInlineMath(block.text, 'normal', 11);
+                break;
+            case 'quote':
+                queueInlineMath(block.text, 'italic', 11);
+                break;
+            case 'list':
+                block.items.forEach((item) => queueInlineMath(item, 'normal', 11));
+                break;
+            case 'table':
+                block.header.forEach((cell) => queueInlineMath(cell, 'bold', 9.5));
+                block.rows.forEach((row) => row.forEach((cell) => queueInlineMath(cell, 'normal', 9.5)));
+                break;
+            case 'math':
+                mathTasks.push(renderMathImage(block.text, true, 12, BASE_COLOR));
+                break;
+        }
+    }
+    if (mathTasks.length) {
+        await Promise.all(mathTasks);
+    }
+
     const isBoldFont = (font: FontKey) =>
         font === 'bold' || font === 'bolditalic' || font === 'codebold';
     const isItalicFont = (font: FontKey) => font === 'italic' || font === 'bolditalic';
 
-    /** Accurate shaped width for Bengali, jsPDF metrics for everything else. */
+    /** Accurate shaped width for Bengali/Math, jsPDF metrics for everything else. */
     const wordWidth = (text: string, run: Run, size: number): number => {
+        if (run.math) {
+            const img = getCachedMathImage(text, Boolean(run.display), size, run.color ?? BASE_COLOR);
+            if (img) return img.wPt;
+        }
         if (docHasBengali && hasBengali(text)) {
             return measureBengaliWidthPt(text, size, isBoldFont(run.font), isItalicFont(run.font));
         }
@@ -190,7 +247,7 @@ export const buildPdfBytes = async (blocks: MdBlock[], title: string): Promise<j
         return doc.getTextWidth(text);
     };
 
-    /** Draw one word; rasterises Bengali, uses vector text for Latin. */
+    /** Draw one word; rasterises Bengali/Math, uses vector text for Latin. */
     const drawWord = (
         text: string,
         run: Run,
@@ -200,6 +257,26 @@ export const buildPdfBytes = async (blocks: MdBlock[], title: string): Promise<j
         width: number,
         strikeColor?: [number, number, number],
     ) => {
+        if (run.math) {
+            const img = getCachedMathImage(text, Boolean(run.display), size, run.color ?? BASE_COLOR);
+            if (img) {
+                const scale = img.wPt > width ? width / img.wPt : 1;
+                const drawW = img.wPt * scale;
+                const drawH = img.hPt * scale;
+                const drawVa = img.verticalAlignPt * scale;
+                doc.addImage(
+                    img.dataUrl,
+                    'PNG',
+                    x,
+                    baseline - drawH - drawVa,
+                    drawW,
+                    drawH,
+                    img.alias,
+                    'FAST',
+                );
+                return;
+            }
+        }
         if (docHasBengali && hasBengali(text)) {
             const img = renderBengali(
                 text,
@@ -265,6 +342,15 @@ export const buildPdfBytes = async (blocks: MdBlock[], title: string): Promise<j
 
         for (const run of runs) {
             const gap = spaceWidth(run, size);
+            if (run.math) {
+                words.push({
+                    text: run.text,
+                    run,
+                    width: Math.min(wordWidth(run.text, run, size), maxWidth),
+                    spaceWidth: gap,
+                });
+                continue;
+            }
             const parts = run.text.split(/\s+/).filter(Boolean);
             for (const part of parts) {
                 words.push({
@@ -538,6 +624,25 @@ case 'heading': {
                 doc.setLineWidth(0.8);
                 doc.line(margin, y, pageW - margin, y);
                 y += 18;
+                break;
+            }
+
+            case 'math': {
+                const img = getCachedMathImage(block.text, true, 12, BASE_COLOR);
+                if (img) {
+                    const scale = img.wPt > contentW ? contentW / img.wPt : 1;
+                    const drawW = img.wPt * scale;
+                    const drawH = img.hPt * scale;
+                    if (y + drawH + 8 > pageH - margin) newPage();
+                    const x = margin + (contentW - drawW) / 2;
+                    doc.addImage(img.dataUrl, 'PNG', x, y, drawW, drawH, img.alias, 'FAST');
+                    y += drawH + 10;
+                } else {
+                    const lines = layout(parseInline(block.text), 11, contentW);
+                    if (y + lines.length * 16 > pageH - margin) newPage();
+                    drawLines(lines, 11, margin, 16);
+                    y += 6;
+                }
                 break;
             }
         }

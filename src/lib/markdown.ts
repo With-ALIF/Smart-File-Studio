@@ -1,3 +1,5 @@
+import katex from 'katex';
+
 export type MdTableAlign = 'left' | 'center' | 'right';
 
 export type MdBlock =
@@ -5,6 +7,7 @@ export type MdBlock =
     | { type: 'paragraph'; text: string }
     | { type: 'list'; ordered: boolean; items: string[] }
     | { type: 'code'; text: string }
+    | { type: 'math'; text: string }
     | { type: 'quote'; text: string }
     | { type: 'table'; header: string[]; rows: string[][]; align: MdTableAlign[] }
     | { type: 'hr' };
@@ -12,10 +15,39 @@ export type MdBlock =
 const escapeHtml = (s: string): string =>
     s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
+const renderKatex = (expr: string, displayMode: boolean): string =>
+    katex.renderToString(expr.trim(), {
+        displayMode,
+        throwOnError: false,
+        strict: false,
+    });
+
+const INLINE_TOKEN_RE =
+    /(`[^`\n]+`)|(\$\$[^$\n]+?\$\$)|(\$(?!\s)(?:\\.|[^$\\\n])+?(?<!\s)\$)/g;
+
 const inlineHtml = (s: string): string => {
-    let out = escapeHtml(s);
+    const tokens: string[] = [];
+    const placeholder = (index: number) => `\u0000MDTOK${index}\u0000`;
+
+    const masked = s.replace(
+        INLINE_TOKEN_RE,
+        (match, codeTok?: string, displayMath?: string, inlineMath?: string) => {
+            const idx = tokens.length;
+            if (codeTok) {
+                tokens.push(`<code>${escapeHtml(codeTok.slice(1, -1))}</code>`);
+            } else if (displayMath) {
+                tokens.push(renderKatex(displayMath.slice(2, -2), true));
+            } else if (inlineMath) {
+                tokens.push(renderKatex(inlineMath.slice(1, -1), false));
+            } else {
+                tokens.push(escapeHtml(match));
+            }
+            return placeholder(idx);
+        }
+    );
+
+    let out = escapeHtml(masked);
     out = out
-        .replace(/`([^`]+)`/g, '<code>$1</code>')
         .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
         .replace(/__([^_]+)__/g, '<strong>$1</strong>')
         .replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>')
@@ -24,7 +56,7 @@ const inlineHtml = (s: string): string => {
         const safe = /^https?:\/\//i.test(u) ? u : '#';
         return `<a href="${safe}">${t}</a>`;
     });
-    return out;
+    return out.replace(/\u0000MDTOK(\d+)\u0000/g, (_m, i) => tokens[Number(i)] ?? '');
 };
 
 
@@ -111,6 +143,25 @@ export const markdownToBlocks = (md: string): MdBlock[] => {
             continue;
         }
 
+        const singleMath = line.match(/^\s*\$\$(.+?)\$\$\s*$/);
+        if (singleMath) {
+            blocks.push({ type: 'math', text: singleMath[1].trim() });
+            i++;
+            continue;
+        }
+
+        if (/^\s*\$\$\s*$/.test(line)) {
+            const mathLines: string[] = [];
+            i++;
+            while (i < lines.length && !/^\s*\$\$\s*$/.test(lines[i])) {
+                mathLines.push(lines[i]);
+                i++;
+            }
+            if (i < lines.length) i++;
+            blocks.push({ type: 'math', text: mathLines.join('\n').trim() });
+            continue;
+        }
+
         if (isTableStart(lines, i)) {
             const header = splitTableRow(line);
             const align = normalizeAlign(parseTableAlign(lines[i + 1]) ?? [], header.length);
@@ -191,6 +242,7 @@ export const markdownToBlocks = (md: string): MdBlock[] => {
             !/^\s*\d+[.)]\s+/.test(lines[i]) &&
             !/^\s*>\s?/.test(lines[i]) &&
             !/^\s*([-*_])\1{2,}\s*$/.test(lines[i]) &&
+            !/^\s*\$\$/.test(lines[i]) &&
             !isTableStart(lines, i)
         ) {
             para.push(lines[i]);
@@ -217,6 +269,9 @@ export const markdownToHtml = (md: string): string => {
                 break;
             case 'code':
                 parts.push(`<pre><code>${escapeHtml(block.text)}</code></pre>`);
+                break;
+            case 'math':
+                parts.push(`<div class="md-math-block">${renderKatex(block.text, true)}</div>`);
                 break;
             case 'hr':
                 parts.push('<hr/>');
@@ -287,6 +342,7 @@ export const markdownToPlainText = (md: string): string => {
                 case 'quote':
                     return stripInlineMarkdown(block.text);
                 case 'code':
+                case 'math':
                     return block.text;
                 case 'list':
                     return block.items

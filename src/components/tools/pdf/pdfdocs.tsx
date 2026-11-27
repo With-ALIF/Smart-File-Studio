@@ -1,48 +1,89 @@
 'use client';
 import React from 'react';
-import { downloadFile } from '../../../lib/utils';
-import { htmlToDocBlob, textToHtml } from '../../../lib/markdown';
+import { downloadFile, readFileAsArrayBuffer } from '../../../lib/utils';
+import { markdownPagesToDocxBlob } from '../../../lib/docx/docxBuilder';
+import { useToast } from '../../../components/Toast';
 import { PdfTextTool, extractPdfPagesForDoc } from './pdftext';
 
-// A4 (595.3 x 841.9pt) minus the 72pt margins used by htmlToDocBlob.
-const CONTENT_WIDTH_PT = 451;
-const CONTENT_HEIGHT_PT = 690;
-
-const pageImageHtml = (src: string, width: number, height: number, alt: string): string => {
-    const scale = Math.min(CONTENT_WIDTH_PT / width, CONTENT_HEIGHT_PT / height);
-    const w = width * scale;
-    const h = height * scale;
-    // Word sizes HTML images from the pixel attributes (96dpi -> 0.75pt),
-    // so pass both those and the exact point size.
-    const wPx = Math.round(w / 0.75);
-    const hPx = Math.round(h / 0.75);
-    return `<p style="margin:0;text-align:center"><img src="${src}" alt="${alt}" width="${wPx}" height="${hPx}" style="width:${w.toFixed(1)}pt;height:${h.toFixed(1)}pt"></p>`;
+const renderPageToBase64Png = async (page: any, scale = 2): Promise<string> => {
+    const viewport = page.getViewport({ scale });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.ceil(viewport.width);
+    canvas.height = Math.ceil(viewport.height);
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('Canvas context unavailable');
+    context.fillStyle = '#ffffff';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvasContext: context, viewport }).promise;
+    const dataUrl = canvas.toDataURL('image/png');
+    return dataUrl.split(',')[1] ?? '';
 };
 
-export const PdfToDocs: React.FC = () => (
-    <PdfTextTool
-        hint="Upload a PDF to make a document"
-        buttonLabel="Download Document"
-        onExtractFile={async (file, name) => {
-            const pages = await extractPdfPagesForDoc(file);
-            let previousWasImage = false;
-            const body = pages
-                .map((page, index) => {
-                    const isImage = Boolean(page.image);
-                    // Keep the original page breaks around picture pages so a
-                    // scan never gets mixed into the middle of a text page.
-                    const breakBefore = index > 0 && (isImage || previousWasImage)
-                        ? ' page-break-before:always;'
-                        : '';
-                    previousWasImage = isImage;
-                    if (page.image) {
-                        return `<div style="margin:0;${breakBefore}">${pageImageHtml(page.image, page.width, page.height, `Page ${index + 1}`)}</div>`;
-                    }
-                    const html = textToHtml(page.text);
-                    return html ? `<div style="margin:0;${breakBefore}">${html}</div>` : '';
-                })
-                .join('\n');
-            downloadFile(htmlToDocBlob(body, name), `${name}.doc`);
-        }}
-    />
-);
+const ocrPdfPages = async (file: File): Promise<{ pages: string[]; engine: string } | null> => {
+    const buffer = await readFileAsArrayBuffer(file);
+    const pdf = await window.pdfjsLib.getDocument({ data: buffer }).promise;
+    const pages: string[] = [];
+    let engine = 'ocr';
+
+    for (let i = 1; i <= pdf.numPages; i++) {
+        const page = await pdf.getPage(i);
+        try {
+            const base64Data = await renderPageToBase64Png(page, 2);
+            const res = await fetch('/api/pdf-ocr', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ base64Data, mimeType: 'image/png' }),
+            });
+            if (res.status === 503) {
+                return null;
+            }
+            if (!res.ok) {
+                throw new Error(`OCR failed on page ${i}`);
+            }
+            const data = (await res.json()) as { markdown?: string; engine?: string };
+            if (data.engine) engine = data.engine;
+            pages.push(data.markdown ?? '');
+        } finally {
+            page.cleanup();
+        }
+    }
+
+    return { pages, engine };
+};
+
+export const PdfToDocs: React.FC = () => {
+    const { showToast } = useToast();
+
+    return (
+        <PdfTextTool
+            hint="Upload a PDF to convert to editable DOCX (with Word equations)"
+            buttonLabel="Download DOCX"
+            onExtractFile={async (file, name) => {
+                let ocrResult: { pages: string[]; engine: string } | null = null;
+                let ocrError = '';
+                try {
+                    ocrResult = await ocrPdfPages(file);
+                } catch (err) {
+                    ocrError = err instanceof Error ? err.message : 'OCR failed';
+                }
+
+                if (ocrResult) {
+                    const blob = await markdownPagesToDocxBlob(ocrResult.pages);
+                    downloadFile(blob, `${name}.docx`);
+                    return;
+                }
+
+                showToast(
+                    ocrError
+                        ? 'Equation OCR API unavailable; exported standard DOCX.'
+                        : 'Equation OCR API not configured; using standard text extraction.',
+                    'error',
+                );
+                const pages = await extractPdfPagesForDoc(file);
+                const fallbackMd = pages.map((p) => p.text || '');
+                const blob = await markdownPagesToDocxBlob(fallbackMd);
+                downloadFile(blob, `${name}.docx`);
+            }}
+        />
+    );
+};
